@@ -1,0 +1,6 @@
+{
+  "name": "VR360 Studio - Hệ thống Quản trị & Trình chiếu Tour Thực tế ảo 360°",
+  "description": "Hệ thống quản trị CMS và trình chiếu tham quan thực tế ảo 360° chạy hoàn toàn trên trình duyệt với Three.js, IndexedDB, sơ đồ radar và xuất gói HTML độc lập.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
