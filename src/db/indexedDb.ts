@@ -1,12 +1,38 @@
 import type { MediaAssetMeta, MediaAssetRecord, MediaKind, TourProject } from '../types/vr';
+import {
+  generateThumbnailBlob,
+  optimizeImageForStorage,
+  replaceFileExtension,
+  type ImageOptimizationPreset,
+} from '../utils/imageOptimizer';
 
 const DB_NAME = 'vr360_studio_db';
 const DB_VERSION = 1;
 const STORE_TOURS = 'tours';
 const STORE_MEDIA = 'media';
 
+/** Keep at most 18 full-resolution Object URLs in memory simultaneously (LRU). */
+const MAX_FULL_URL_CACHE = 18;
+const fullUrlCache = new Map<string, string>();
+/** Dedicated cache for tiny (~15-25KB) thumbnails used in lists and bottom strips. */
+const thumbUrlCache = new Map<string, string>();
+
 let dbPromise: Promise<IDBDatabase> | null = null;
-const objectUrlCache = new Map<string, string>();
+
+function touchLruFullUrl(id: string, url: string): void {
+  if (fullUrlCache.has(id)) {
+    fullUrlCache.delete(id);
+  }
+  fullUrlCache.set(id, url);
+
+  while (fullUrlCache.size > MAX_FULL_URL_CACHE) {
+    const oldestKey = fullUrlCache.keys().next().value;
+    if (!oldestKey || oldestKey === id) break;
+    const oldUrl = fullUrlCache.get(oldestKey);
+    if (oldUrl) URL.revokeObjectURL(oldUrl);
+    fullUrlCache.delete(oldestKey);
+  }
+}
 
 export function openDatabase(): Promise<IDBDatabase> {
   if (dbPromise) return dbPromise;
@@ -79,22 +105,65 @@ export async function deleteTourById(tourId: string): Promise<void> {
   await txDone(tx);
 }
 
+export interface SaveMediaResult extends MediaAssetMeta {
+  savedPercent: number;
+}
+
 export async function saveMediaAsset(params: {
   id?: string;
   tourId?: string;
   name: string;
   kind: MediaKind;
   blob: Blob;
-}): Promise<MediaAssetMeta> {
+  optimizePreset?: ImageOptimizationPreset;
+}): Promise<SaveMediaResult> {
   const id = params.id ?? `media_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+  let finalBlob = params.blob;
+  let finalName = params.name;
+  let thumbBlob: Blob | undefined;
+  let width: number | undefined;
+  let height: number | undefined;
+  const originalSize = params.blob.size;
+  let savedPercent = 0;
+
+  const isImage = params.kind !== 'audio' && (params.blob.type.startsWith('image/') || !params.blob.type);
+
+  if (isImage) {
+    try {
+      // Only compress when an optimizePreset is supplied (or auto-thumb without touching blob if omitted)
+      const preset: ImageOptimizationPreset = params.optimizePreset ?? 'original';
+      const opt = await optimizeImageForStorage(params.blob, {
+        preset,
+        preferWebp: true,
+        thumbMaxWidth: 360,
+      });
+      finalBlob = opt.blob;
+      thumbBlob = opt.thumbBlob;
+      width = opt.width;
+      height = opt.height;
+      savedPercent = opt.savedPercent;
+      if (preset !== 'original' && opt.mimeType !== params.blob.type) {
+        finalName = replaceFileExtension(params.name, opt.mimeType);
+      }
+    } catch {
+      // Fall back gracefully to raw blob if canvas decode fails
+      finalBlob = params.blob;
+    }
+  }
+
   const record: MediaAssetRecord = {
     id,
     tourId: params.tourId,
-    name: params.name,
+    name: finalName,
     kind: params.kind,
-    mimeType: params.blob.type || 'application/octet-stream',
-    size: params.blob.size,
-    blob: params.blob,
+    mimeType: finalBlob.type || 'application/octet-stream',
+    size: finalBlob.size,
+    originalSize,
+    width,
+    height,
+    blob: finalBlob,
+    thumbBlob,
     createdAt: new Date().toISOString(),
   };
 
@@ -103,10 +172,14 @@ export async function saveMediaAsset(params: {
   tx.objectStore(STORE_MEDIA).put(record);
   await txDone(tx);
 
-  // Invalidate old cached URL if overwritten
-  if (objectUrlCache.has(id)) {
-    URL.revokeObjectURL(objectUrlCache.get(id)!);
-    objectUrlCache.delete(id);
+  // Invalidate stale cached URLs if overwritten
+  if (fullUrlCache.has(id)) {
+    URL.revokeObjectURL(fullUrlCache.get(id)!);
+    fullUrlCache.delete(id);
+  }
+  if (thumbUrlCache.has(id)) {
+    URL.revokeObjectURL(thumbUrlCache.get(id)!);
+    thumbUrlCache.delete(id);
   }
 
   return {
@@ -116,7 +189,12 @@ export async function saveMediaAsset(params: {
     kind: record.kind,
     mimeType: record.mimeType,
     size: record.size,
+    originalSize: record.originalSize,
+    width: record.width,
+    height: record.height,
+    hasThumb: Boolean(record.thumbBlob),
     createdAt: record.createdAt,
+    savedPercent,
   };
 }
 
@@ -138,6 +216,10 @@ export async function getAllMediaMeta(): Promise<MediaAssetMeta[]> {
       kind: r.kind,
       mimeType: r.mimeType,
       size: r.size,
+      originalSize: r.originalSize,
+      width: r.width,
+      height: r.height,
+      hasThumb: Boolean(r.thumbBlob),
       createdAt: r.createdAt,
     }))
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -149,21 +231,72 @@ export async function deleteMediaAsset(id: string): Promise<void> {
   tx.objectStore(STORE_MEDIA).delete(id);
   await txDone(tx);
 
-  if (objectUrlCache.has(id)) {
-    URL.revokeObjectURL(objectUrlCache.get(id)!);
-    objectUrlCache.delete(id);
+  if (fullUrlCache.has(id)) {
+    URL.revokeObjectURL(fullUrlCache.get(id)!);
+    fullUrlCache.delete(id);
+  }
+  if (thumbUrlCache.has(id)) {
+    URL.revokeObjectURL(thumbUrlCache.get(id)!);
+    thumbUrlCache.delete(id);
   }
 }
 
+/**
+ * Retrieves full-resolution Object URL backed by an LRU cache (max 18 active blobs)
+ * so high-res 4K/8K panoramas do not accumulate unbounded RAM.
+ */
 export async function getMediaObjectUrl(id: string | undefined): Promise<string | null> {
   if (!id) return null;
-  if (objectUrlCache.has(id)) {
-    return objectUrlCache.get(id)!;
+  if (fullUrlCache.has(id)) {
+    const existing = fullUrlCache.get(id)!;
+    touchLruFullUrl(id, existing);
+    return existing;
   }
   const record = await getMediaRecord(id);
   if (!record?.blob) return null;
   const url = URL.createObjectURL(record.blob);
-  objectUrlCache.set(id, url);
+  touchLruFullUrl(id, url);
+  return url;
+}
+
+/**
+ * Retrieves lightweight (~15-25KB) thumbnail Object URL for UI lists, tour cards,
+ * media grids, and VR bottom thumbnail strips. Lazily creates & persists thumbBlob
+ * for legacy records that predate thumbnail support.
+ */
+export async function getMediaThumbnailUrl(id: string | undefined): Promise<string | null> {
+  if (!id) return null;
+  if (thumbUrlCache.has(id)) {
+    return thumbUrlCache.get(id)!;
+  }
+  const record = await getMediaRecord(id);
+  if (!record?.blob) return null;
+
+  if (record.kind === 'audio') {
+    return getMediaObjectUrl(id);
+  }
+
+  let tBlob = record.thumbBlob;
+  if (!tBlob) {
+    try {
+      const generated = await generateThumbnailBlob(record.blob, 360);
+      tBlob = generated.thumbBlob;
+      // Persist lazily back to IndexedDB so future loads never regenerate
+      const db = await openDatabase();
+      const tx = db.transaction(STORE_MEDIA, 'readwrite');
+      tx.objectStore(STORE_MEDIA).put({
+        ...record,
+        thumbBlob: tBlob,
+        width: record.width ?? generated.width,
+        height: record.height ?? generated.height,
+      });
+    } catch {
+      tBlob = record.blob;
+    }
+  }
+
+  const url = URL.createObjectURL(tBlob);
+  thumbUrlCache.set(id, url);
   return url;
 }
 
@@ -179,9 +312,23 @@ export async function preloadMediaUrls(ids: Array<string | undefined>): Promise<
   return result;
 }
 
+export async function preloadThumbnailUrls(
+  ids: Array<string | undefined>,
+): Promise<Record<string, string>> {
+  const uniqueIds = Array.from(new Set(ids.filter((id): id is string => Boolean(id))));
+  const result: Record<string, string> = {};
+  await Promise.all(
+    uniqueIds.map(async (id) => {
+      const url = await getMediaThumbnailUrl(id);
+      if (url) result[id] = url;
+    }),
+  );
+  return result;
+}
+
 export function getCachedMediaUrl(id: string | undefined): string | undefined {
   if (!id) return undefined;
-  return objectUrlCache.get(id);
+  return fullUrlCache.get(id);
 }
 
 export async function getTotalStorageBytes(): Promise<number> {
@@ -190,7 +337,10 @@ export async function getTotalStorageBytes(): Promise<number> {
   const mediaRecords = (await reqToPromise(tx.objectStore(STORE_MEDIA).getAll())) as MediaAssetRecord[];
   const tours = (await reqToPromise(tx.objectStore(STORE_TOURS).getAll())) as TourProject[];
 
-  const mediaBytes = mediaRecords.reduce((sum, item) => sum + (item.size || item.blob?.size || 0), 0);
+  const mediaBytes = mediaRecords.reduce(
+    (sum, item) => sum + (item.size || item.blob?.size || 0) + (item.thumbBlob?.size || 0),
+    0,
+  );
   const metadataBytes = new Blob([JSON.stringify(tours)]).size;
   return mediaBytes + metadataBytes;
 }
@@ -230,7 +380,6 @@ export async function cloneTourWithMedia(source: TourProject): Promise<TourProje
   const now = new Date().toISOString();
   const newTourId = `tour_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
 
-  // Duplicate referenced media so editing/deleting the clone never affects the original
   const mediaIds = collectTourMediaIds(source);
   const idMap = new Map<string, string>();
 

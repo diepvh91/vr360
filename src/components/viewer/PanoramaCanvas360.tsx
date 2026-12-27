@@ -19,6 +19,10 @@ export interface CameraViewState {
 
 export interface PanoramaCanvas360Props {
   panoramaUrl: string | null;
+  /** Lightweight ~15-25KB preview texture shown immediately while full-res 4K/8K decodes (Layer 1) */
+  previewUrl?: string | null;
+  /** Optional list of adjacent hotspot scene URLs to prefetch into WebGL LRU cache */
+  prefetchUrls?: string[];
   nadirUrl?: string | null;
   nadirScale?: number;
   initialYaw: number;
@@ -91,6 +95,8 @@ function detectSoftwareGl(): boolean {
 
 export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
   panoramaUrl,
+  previewUrl = null,
+  prefetchUrls = [],
   nadirUrl,
   nadirScale = 0.24,
   initialYaw,
@@ -167,10 +173,31 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
     camera: THREE.PerspectiveCamera;
     sphereMesh: THREE.Mesh;
     sphereMat: THREE.MeshBasicMaterial;
+    hiResSphereMesh: THREE.Mesh;
+    hiResSphereMat: THREE.MeshBasicMaterial;
     nadirMesh: THREE.Mesh;
     nadirMat: THREE.MeshBasicMaterial;
     isSoftwareGl: boolean;
   } | null>(null);
+
+  /** Tracks transient Layer-1 preview texture & active Layer-2 crossfade animation */
+  const progressiveRef = useRef<{
+    activePreviewTex: THREE.Texture | null;
+    fadeProgress: number;
+    isFading: boolean;
+    pendingPromoteTex: THREE.Texture | null;
+    appliedSceneKey: string | null;
+  }>({
+    activePreviewTex: null,
+    fadeProgress: 1,
+    isFading: false,
+    pendingPromoteTex: null,
+    appliedSceneKey: null,
+  });
+
+  /** LRU cache holding at most 6 decoded WebGL textures to prevent VRAM leaks */
+  const textureCacheRef = useRef<Map<string, THREE.Texture>>(new Map());
+  const MAX_TEXTURE_CACHE = 6;
 
   // Handle focus jump requests (e.g. from Hotspots / POIs list or "Reset view")
   useEffect(() => {
@@ -213,12 +240,26 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
       1100,
     );
 
-    // Inverted equirectangular sphere
+    // Layer 1 base equirectangular sphere (renders instant preview or settled full-res texture)
     const sphereGeo = new THREE.SphereGeometry(500, 64, 36);
     sphereGeo.scale(-1, 1, 1);
     const sphereMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const sphereMesh = new THREE.Mesh(sphereGeo, sphereMat);
     scene.add(sphereMesh);
+
+    // Layer 2 progressive crossfade sphere (sits slightly inside base sphere and fades 0 -> 1 when 4K/8K finishes)
+    const hiResSphereGeo = new THREE.SphereGeometry(496, 64, 36);
+    hiResSphereGeo.scale(-1, 1, 1);
+    const hiResSphereMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      visible: false,
+    });
+    const hiResSphereMesh = new THREE.Mesh(hiResSphereGeo, hiResSphereMat);
+    hiResSphereMesh.renderOrder = 1;
+    scene.add(hiResSphereMesh);
 
     // Circular Nadir tripod cover at -90 deg
     const nadirGeo = new THREE.CircleGeometry(1, 48);
@@ -240,6 +281,8 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
       camera,
       sphereMesh,
       sphereMat,
+      hiResSphereMesh,
+      hiResSphereMat,
       nadirMesh,
       nadirMat,
       isSoftwareGl,
@@ -477,6 +520,33 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
       );
       camera.lookAt(_targetVec);
 
+      // Smooth 2-layer progressive WebGL crossfade (Layer 1 preview -> Layer 2 full-res HD)
+      const prog = progressiveRef.current;
+      if (prog.isFading && prog.pendingPromoteTex) {
+        prog.fadeProgress = isSoftwareGl ? 1 : Math.min(1, prog.fadeProgress + dt * 3.8);
+        // Smoothstep easing for natural optical sharpening
+        const eased = prog.fadeProgress * prog.fadeProgress * (3 - 2 * prog.fadeProgress);
+        hiResSphereMat.opacity = eased;
+
+        if (prog.fadeProgress >= 1) {
+          sphereMat.map = prog.pendingPromoteTex;
+          sphereMat.color.setHex(0xffffff);
+          sphereMat.needsUpdate = true;
+
+          hiResSphereMat.visible = false;
+          hiResSphereMat.opacity = 0;
+          hiResSphereMat.map = null;
+          hiResSphereMat.needsUpdate = true;
+
+          if (prog.activePreviewTex && prog.activePreviewTex !== prog.pendingPromoteTex) {
+            prog.activePreviewTex.dispose();
+          }
+          prog.activePreviewTex = null;
+          prog.pendingPromoteTex = null;
+          prog.isFading = false;
+        }
+      }
+
       renderer.render(scene, camera);
 
       const width = container?.clientWidth || window.innerWidth;
@@ -518,8 +588,21 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
       window.removeEventListener('deviceorientation', onDeviceOrientation);
 
       sphereGeo.dispose();
-      if (sphereMat.map) sphereMat.map.dispose();
+      hiResSphereGeo.dispose();
+      // Dispose any transient Layer-1 preview texture
+      if (progressiveRef.current.activePreviewTex) {
+        progressiveRef.current.activePreviewTex.dispose();
+        progressiveRef.current.activePreviewTex = null;
+      }
+      progressiveRef.current.pendingPromoteTex = null;
+      progressiveRef.current.isFading = false;
+      // Dispose all LRU cached textures cleanly to free VRAM
+      textureCacheRef.current.forEach((tex) => tex.dispose());
+      textureCacheRef.current.clear();
+      sphereMat.map = null;
       sphereMat.dispose();
+      hiResSphereMat.map = null;
+      hiResSphereMat.dispose();
       nadirGeo.dispose();
       if (nadirMat.map) nadirMat.map.dispose();
       nadirMat.dispose();
@@ -528,74 +611,253 @@ export const PanoramaCanvas360: React.FC<PanoramaCanvas360Props> = ({
     };
   }, []);
 
-  // Load / transition panorama texture when scene changes
+  // Helper to insert/touch texture in LRU cache and dispose oldest unused texture beyond cap
+  const cachePutTexture = (
+    url: string,
+    tex: THREE.Texture,
+    protectedTex?: THREE.Texture | null,
+  ) => {
+    const cache = textureCacheRef.current;
+    if (cache.has(url)) {
+      cache.delete(url);
+    }
+    cache.set(url, tex);
+    while (cache.size > MAX_TEXTURE_CACHE) {
+      let evicted = false;
+      for (const [key, candidate] of cache.entries()) {
+        if (
+          key === url ||
+          candidate === protectedTex ||
+          candidate === progressiveRef.current.pendingPromoteTex
+        ) {
+          continue;
+        }
+        candidate.dispose();
+        cache.delete(key);
+        evicted = true;
+        break;
+      }
+      if (!evicted) break;
+    }
+  };
+
+  // 2-Layer Progressive Loading: instant Layer-1 preview -> smooth WebGL Layer-2 full-res crossfade
   useEffect(() => {
     const ctx = threeRef.current;
     if (!ctx) return;
 
-    if (!panoramaUrl) {
-      if (ctx.sphereMat.map) {
-        ctx.sphereMat.map.dispose();
-        ctx.sphereMat.map = null;
-        ctx.sphereMat.color.setHex(0x1e293b);
-        ctx.sphereMat.needsUpdate = true;
-      }
+    const prog = progressiveRef.current;
+
+    if (!panoramaUrl && !previewUrl) {
+      ctx.sphereMat.map = null;
+      ctx.sphereMat.color.setHex(0x1e293b);
+      ctx.sphereMat.needsUpdate = true;
+      ctx.hiResSphereMat.visible = false;
+      ctx.hiResSphereMat.map = null;
+      prog.isFading = false;
+      prog.pendingPromoteTex = null;
       return;
     }
 
     let cancelled = false;
-    setIsLoadingTexture(true);
+    const isNewScene = prog.appliedSceneKey !== sceneKey;
+    const cache = textureCacheRef.current;
+    const cachedFullTex = panoramaUrl ? cache.get(panoramaUrl) ?? null : null;
 
-    if (transitionEffect === 'zoom') {
-      stateRef.current.targetHfov = Math.max(stateRef.current.minHfov, stateRef.current.hfov - 16);
+    const resetCameraForNewScene = () => {
+      if (!isNewScene) return;
+      prog.appliedSceneKey = sceneKey;
+      stateRef.current.yaw = initialYaw;
+      stateRef.current.pitch = initialPitch;
+      stateRef.current.targetYaw = initialYaw;
+      stateRef.current.targetPitch = initialPitch;
+      stateRef.current.hfov =
+        transitionEffect === 'zoom' ? Math.min(maxHfov, initialHfov + 10) : initialHfov;
+      stateRef.current.targetHfov = initialHfov;
+    };
+
+    const disposePreviewTex = () => {
+      if (prog.activePreviewTex) {
+        prog.activePreviewTex.dispose();
+        prog.activePreviewTex = null;
+      }
+    };
+
+    const applyFullTextureDirect = (url: string, texture: THREE.Texture) => {
+      cachePutTexture(url, texture, texture);
+      ctx.hiResSphereMat.visible = false;
+      ctx.hiResSphereMat.opacity = 0;
+      ctx.hiResSphereMat.map = null;
+      prog.isFading = false;
+      prog.pendingPromoteTex = null;
+
+      const prevPreview = prog.activePreviewTex;
+      ctx.sphereMat.map = texture;
+      ctx.sphereMat.color.setHex(0xffffff);
+      ctx.sphereMat.needsUpdate = true;
+      if (prevPreview && prevPreview !== texture) {
+        prevPreview.dispose();
+      }
+      prog.activePreviewTex = null;
+
+      resetCameraForNewScene();
+      setIsLoadingTexture(false);
+      setTransitionOpacity(0);
+    };
+
+    const crossfadeToFullTexture = (url: string, texture: THREE.Texture) => {
+      cachePutTexture(url, texture, texture);
+      // If a Layer-1 preview is currently visible on the base sphere, smoothly crossfade Layer 2 over it
+      if (prog.activePreviewTex && ctx.sphereMat.map === prog.activePreviewTex) {
+        ctx.hiResSphereMat.map = texture;
+        ctx.hiResSphereMat.opacity = 0;
+        ctx.hiResSphereMat.visible = true;
+        ctx.hiResSphereMat.needsUpdate = true;
+        prog.fadeProgress = 0;
+        prog.pendingPromoteTex = texture;
+        prog.isFading = true;
+        resetCameraForNewScene();
+        setIsLoadingTexture(false);
+        setTransitionOpacity(0);
+      } else {
+        applyFullTextureDirect(url, texture);
+      }
+    };
+
+    const applyLayer1Preview = (previewTex: THREE.Texture) => {
+      // Do not downgrade if full-res already arrived
+      if (cancelled || (panoramaUrl && ctx.sphereMat.map === cache.get(panoramaUrl))) {
+        previewTex.dispose();
+        return;
+      }
+      ctx.hiResSphereMat.visible = false;
+      ctx.hiResSphereMat.opacity = 0;
+      ctx.hiResSphereMat.map = null;
+      prog.isFading = false;
+      prog.pendingPromoteTex = null;
+
+      disposePreviewTex();
+      prog.activePreviewTex = previewTex;
+      ctx.sphereMat.map = previewTex;
+      ctx.sphereMat.color.setHex(0xffffff);
+      ctx.sphereMat.needsUpdate = true;
+
+      resetCameraForNewScene();
+      setIsLoadingTexture(false);
+      setTransitionOpacity(0);
+    };
+
+    if (isNewScene) {
+      if (transitionEffect === 'zoom') {
+        stateRef.current.targetHfov = Math.max(
+          stateRef.current.minHfov,
+          stateRef.current.hfov - 16,
+        );
+      }
+      setTransitionOpacity(1);
+      if (!cachedFullTex && !previewUrl) {
+        setIsLoadingTexture(true);
+      }
     }
-    setTransitionOpacity(1);
 
     const loader = new THREE.TextureLoader();
+    const delayMs = isNewScene ? (cachedFullTex ? 100 : previewUrl ? 110 : 170) : 0;
+
     const timer = window.setTimeout(() => {
-      loader.load(
-        panoramaUrl,
-        (texture) => {
-          if (cancelled) {
-            texture.dispose();
-            return;
-          }
-          texture.colorSpace = THREE.SRGBColorSpace;
-          texture.minFilter = THREE.LinearFilter;
-          texture.magFilter = THREE.LinearFilter;
-          texture.anisotropy = Math.min(8, ctx.renderer.capabilities.getMaxAnisotropy());
+      if (cancelled) return;
 
-          if (ctx.sphereMat.map) ctx.sphereMat.map.dispose();
-          ctx.sphereMat.map = texture;
-          ctx.sphereMat.color.setHex(0xffffff);
-          ctx.sphereMat.needsUpdate = true;
+      // Fast path: full-res texture already cached in WebGL LRU
+      if (cachedFullTex && panoramaUrl) {
+        applyFullTextureDirect(panoramaUrl, cachedFullTex);
+        return;
+      }
 
-          // Apply new scene initial orientation
-          stateRef.current.yaw = initialYaw;
-          stateRef.current.pitch = initialPitch;
-          stateRef.current.targetYaw = initialYaw;
-          stateRef.current.targetPitch = initialPitch;
-          stateRef.current.hfov = transitionEffect === 'zoom' ? Math.min(maxHfov, initialHfov + 10) : initialHfov;
-          stateRef.current.targetHfov = initialHfov;
+      // Layer 1: Immediately load lightweight preview (~15-25KB) for instant visual reveal
+      if (previewUrl && isNewScene) {
+        loader.load(
+          previewUrl,
+          (previewTex) => {
+            if (cancelled) {
+              previewTex.dispose();
+              return;
+            }
+            previewTex.colorSpace = THREE.SRGBColorSpace;
+            previewTex.minFilter = THREE.LinearFilter;
+            previewTex.magFilter = THREE.LinearFilter;
+            applyLayer1Preview(previewTex);
+          },
+          undefined,
+          () => {
+            // If preview fails, fallback to loading indicator while full-res loads
+            if (!cancelled && !panoramaUrl) setTransitionOpacity(0);
+          },
+        );
+      }
 
-          setIsLoadingTexture(false);
-          setTransitionOpacity(0);
-        },
-        undefined,
-        () => {
-          if (!cancelled) {
-            setIsLoadingTexture(false);
-            setTransitionOpacity(0);
-          }
-        },
-      );
-    }, 180);
+      // Layer 2: Decode full-resolution 4K/8K panorama in background and crossfade seamlessly
+      if (panoramaUrl) {
+        loader.load(
+          panoramaUrl,
+          (texture) => {
+            texture.colorSpace = THREE.SRGBColorSpace;
+            texture.minFilter = THREE.LinearFilter;
+            texture.magFilter = THREE.LinearFilter;
+            texture.anisotropy = Math.min(8, ctx.renderer.capabilities.getMaxAnisotropy());
+            if (cancelled) {
+              // Keep decoded HD texture warm in LRU cache instead of wasting GPU work
+              cachePutTexture(panoramaUrl, texture, ctx.sphereMat.map);
+              return;
+            }
+            crossfadeToFullTexture(panoramaUrl, texture);
+          },
+          undefined,
+          () => {
+            if (!cancelled) {
+              setIsLoadingTexture(false);
+              setTransitionOpacity(0);
+            }
+          },
+        );
+      }
+    }, delayMs);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [panoramaUrl, sceneKey]);
+  }, [panoramaUrl, previewUrl, sceneKey]);
+
+  // Background prefetch adjacent hotspot scenes into WebGL LRU cache
+  useEffect(() => {
+    const ctx = threeRef.current;
+    if (!ctx || prefetchUrls.length === 0) return;
+
+    let cancelled = false;
+    const loader = new THREE.TextureLoader();
+    const targets = prefetchUrls.slice(0, 3);
+
+    const timer = window.setTimeout(() => {
+      targets.forEach((url) => {
+        if (cancelled || !url || textureCacheRef.current.has(url)) return;
+        loader.load(url, (tex) => {
+          if (cancelled || !threeRef.current) {
+            tex.dispose();
+            return;
+          }
+          tex.colorSpace = THREE.SRGBColorSpace;
+          tex.minFilter = THREE.LinearFilter;
+          tex.magFilter = THREE.LinearFilter;
+          tex.anisotropy = Math.min(8, ctx.renderer.capabilities.getMaxAnisotropy());
+          cachePutTexture(url, tex, ctx.sphereMat.map);
+        });
+      });
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [prefetchUrls.join('|')]);
 
   // Update Nadir cap image and scale
   useEffect(() => {

@@ -16,7 +16,11 @@ import {
   VolumeX,
   X,
 } from 'lucide-react';
-import { preloadMediaUrls } from '../../db/indexedDb';
+import {
+  getMediaObjectUrl,
+  preloadMediaUrls,
+  preloadThumbnailUrls,
+} from '../../db/indexedDb';
 import type { SceneHotspot, ScenePoi, TourProject, TransitionEffect } from '../../types/vr';
 import { CameraViewState, PanoramaCanvas360 } from './PanoramaCanvas360';
 
@@ -45,6 +49,12 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
     tour.settings.transitionEffect,
   );
   const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const [sceneThumbUrls, setSceneThumbUrls] = useState<Record<string, string>>({});
+  const [activePanorama, setActivePanorama] = useState<{ sceneId: string; url: string | null }>({
+    sceneId: '',
+    url: null,
+  });
+  const [prefetchUrls, setPrefetchUrls] = useState<string[]>([]);
   const [autoRotate, setAutoRotate] = useState<boolean>(tour.settings.autoRotate);
   const [bgmPlaying, setBgmPlaying] = useState<boolean>(false);
   const [gyroEnabled, setGyroEnabled] = useState<boolean>(false);
@@ -78,29 +88,94 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
     return map;
   }, [sortedScenes]);
 
-  // Preload all tour media object URLs from IndexedDB
+  // 1. Load core UI assets (logo, nadir, BGM, floorplan) + tiny thumbnails (~15KB each) for all scenes
   useEffect(() => {
     let active = true;
-    const ids: Array<string | undefined> = [
+    const coreIds: Array<string | undefined> = [
       tour.settings.logoMediaId,
       tour.settings.nadirMediaId,
       tour.settings.bgmMediaId,
       tour.floorplan.mediaId,
-      ...tour.galleryMediaIds,
-      ...tour.scenes.flatMap((s) => [
-        s.panoramaMediaId,
-        ...s.pois.flatMap((p) => [p.imageMediaId, p.audioMediaId]),
-      ]),
     ];
+    const scenePanoIds = tour.scenes.map((s) => s.panoramaMediaId);
 
-    preloadMediaUrls(ids).then((urls) => {
-      if (active) setMediaUrls(urls);
-    });
+    Promise.all([preloadMediaUrls(coreIds), preloadThumbnailUrls(scenePanoIds)]).then(
+      ([coreUrls, thumbUrls]) => {
+        if (!active) return;
+        setMediaUrls((prev) => ({ ...prev, ...coreUrls }));
+        setSceneThumbUrls(thumbUrls);
+      },
+    );
 
     return () => {
       active = false;
     };
   }, [tour]);
+
+  // 2. Lazy-load full-res panorama for active scene + prefetch up to 3 hotspot-linked neighbor scenes
+  useEffect(() => {
+    let active = true;
+    if (!activeScene) {
+      setActivePanorama({ sceneId: '', url: null });
+      setPrefetchUrls([]);
+      return;
+    }
+
+    const targetSceneId = activeScene.id;
+    getMediaObjectUrl(activeScene.panoramaMediaId).then((url) => {
+      if (active) setActivePanorama({ sceneId: targetSceneId, url });
+    });
+
+    const neighborMediaIds = Array.from(
+      new Set(
+        activeScene.hotspots
+          .map((h) => sortedScenes.find((s) => s.id === h.targetSceneId)?.panoramaMediaId)
+          .filter((id): id is string => Boolean(id && id !== activeScene.panoramaMediaId)),
+      ),
+    ).slice(0, 3);
+
+    if (neighborMediaIds.length > 0) {
+      preloadMediaUrls(neighborMediaIds).then((urls) => {
+        if (active) setPrefetchUrls(Object.values(urls));
+      });
+    } else {
+      setPrefetchUrls([]);
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [activeScene, sortedScenes]);
+
+  // 3. Lazy-load POI image/audio strictly when a POI modal is opened
+  useEffect(() => {
+    let active = true;
+    if (!selectedPoi) return;
+    const needed = [selectedPoi.imageMediaId, selectedPoi.audioMediaId].filter(
+      (id): id is string => Boolean(id && !mediaUrls[id]),
+    );
+    if (needed.length === 0) return;
+    preloadMediaUrls(needed).then((urls) => {
+      if (active) setMediaUrls((prev) => ({ ...prev, ...urls }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [selectedPoi]);
+
+  // 4. Lazy-load Gallery images only when the user opens the Photo Gallery modal
+  useEffect(() => {
+    let active = true;
+    if (galleryIndex === null || tour.galleryMediaIds.length === 0) return;
+    const needed = tour.galleryMediaIds.filter((id) => !mediaUrls[id]);
+    if (needed.length === 0) return;
+    preloadMediaUrls(needed).then((urls) => {
+      if (active) setMediaUrls((prev) => ({ ...prev, ...urls }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [galleryIndex, tour.galleryMediaIds]);
 
   // Sync BGM playback
   useEffect(() => {
@@ -190,7 +265,9 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
       {/* 360° WebGL Viewport */}
       {activeScene ? (
         <PanoramaCanvas360
-          panoramaUrl={mediaUrls[activeScene.panoramaMediaId] ?? null}
+          panoramaUrl={activePanorama.sceneId === activeScene.id ? activePanorama.url : null}
+          previewUrl={sceneThumbUrls[activeScene.panoramaMediaId] ?? null}
+          prefetchUrls={prefetchUrls}
           nadirUrl={nadirUrl}
           nadirScale={tour.settings.nadirScale}
           initialYaw={activeScene.initialYaw}
@@ -360,7 +437,7 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
             {showThumbs && sortedScenes.length > 0 && (
               <div className="pointer-events-auto flex items-center gap-2 overflow-x-auto max-w-full rounded-xl bg-slate-950/88 border border-white/15 p-2 shadow-2xl">
                 {sortedScenes.map((scene) => {
-                  const thumb = mediaUrls[scene.panoramaMediaId];
+                  const thumb = sceneThumbUrls[scene.panoramaMediaId];
                   const isCurrent = scene.id === activeScene?.id;
                   return (
                     <button
@@ -458,14 +535,14 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
                 </button>
               )}
 
-              {galleryUrls.length > 0 && (
+              {tour.galleryMediaIds.length > 0 && (
                 <button
                   type="button"
                   onClick={() => setGalleryIndex(0)}
                   className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-white/10 transition-colors whitespace-nowrap"
                 >
                   <Images className="w-3.5 h-3.5" />
-                  <span>Thư viện ({galleryUrls.length})</span>
+                  <span>Thư viện ({tour.galleryMediaIds.length})</span>
                 </button>
               )}
 
@@ -555,7 +632,7 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
       )}
 
       {/* Photo Gallery Modal */}
-      {galleryIndex !== null && galleryUrls[galleryIndex] && (
+      {galleryIndex !== null && tour.galleryMediaIds.length > 0 && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/88 p-4"
           onClick={() => setGalleryIndex(null)}
@@ -568,7 +645,7 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
               <div className="text-sm font-semibold text-white">
                 Bộ sưu tập hình ảnh — {tour.title}
                 <span className="ml-2 font-mono text-xs text-slate-400 tabular-nums">
-                  ({galleryIndex + 1}/{galleryUrls.length})
+                  ({galleryIndex + 1}/{tour.galleryMediaIds.length})
                 </span>
               </div>
               <button
@@ -581,18 +658,25 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
             </div>
 
             <div className="relative mt-4 flex items-center justify-center bg-slate-950 rounded-xl overflow-hidden min-h-[300px] max-h-[68vh]">
-              <img
-                src={galleryUrls[galleryIndex]}
-                alt={`Ảnh thư viện ${galleryIndex + 1}`}
-                referrerPolicy="no-referrer"
-                className="max-h-[66vh] w-auto object-contain"
-              />
-              {galleryUrls.length > 1 && (
+              {galleryUrls[galleryIndex] ? (
+                <img
+                  src={galleryUrls[galleryIndex]}
+                  alt={`Ảnh thư viện ${galleryIndex + 1}`}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[66vh] w-auto object-contain"
+                />
+              ) : (
+                <div className="py-20 text-xs text-slate-400">Đang tải hình ảnh chất lượng cao...</div>
+              )}
+              {tour.galleryMediaIds.length > 1 && (
                 <>
                   <button
                     type="button"
                     onClick={() =>
-                      setGalleryIndex((galleryIndex - 1 + galleryUrls.length) % galleryUrls.length)
+                      setGalleryIndex(
+                        (galleryIndex - 1 + tour.galleryMediaIds.length) %
+                          tour.galleryMediaIds.length,
+                      )
                     }
                     className="absolute left-3 p-2.5 rounded-full bg-slate-950/80 hover:bg-slate-900 border border-white/15 text-white"
                   >
@@ -600,7 +684,9 @@ export const VrViewerModal: React.FC<VrViewerModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => setGalleryIndex((galleryIndex + 1) % galleryUrls.length)}
+                    onClick={() =>
+                      setGalleryIndex((galleryIndex + 1) % tour.galleryMediaIds.length)
+                    }
                     className="absolute right-3 p-2.5 rounded-full bg-slate-950/80 hover:bg-slate-900 border border-white/15 text-white"
                   >
                     <ChevronRight className="w-5 h-5" />

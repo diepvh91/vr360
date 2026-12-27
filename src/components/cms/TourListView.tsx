@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { preloadMediaUrls } from '../../db/indexedDb';
+import { preloadThumbnailUrls } from '../../db/indexedDb';
 import { TOUR_CATEGORIES, createNewTourTemplate } from '../../db/seedData';
 import type { TourProject } from '../../types/vr';
 
@@ -56,7 +56,7 @@ export const TourListView: React.FC<TourListViewProps> = ({
   useEffect(() => {
     let active = true;
     const ids = tours.map((t) => t.thumbnailMediaId || t.scenes[0]?.panoramaMediaId);
-    preloadMediaUrls(ids).then((urls) => {
+    preloadThumbnailUrls(ids).then((urls) => {
       if (active) setThumbUrls(urls);
     });
     return () => {

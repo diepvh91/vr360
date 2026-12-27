@@ -12,7 +12,9 @@ import {
 import {
   deleteMediaAsset,
   formatFileSize,
+  getMediaObjectUrl,
   preloadMediaUrls,
+  preloadThumbnailUrls,
   saveMediaAsset,
 } from '../../db/indexedDb';
 import type { MediaAssetMeta, TourProject } from '../../types/vr';
@@ -59,13 +61,15 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
 
   useEffect(() => {
     let active = true;
-    preloadMediaUrls(filtered.map((m) => m.id)).then((urls) => {
+    const ids = filtered.map((m) => m.id);
+    const loader = mode === 'audio' ? preloadMediaUrls : preloadThumbnailUrls;
+    loader(ids).then((urls) => {
       if (active) setMediaUrls(urls);
     });
     return () => {
       active = false;
     };
-  }, [filtered]);
+  }, [filtered, mode]);
 
   const handleUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -79,6 +83,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
         name: file.name,
         kind: mode === 'audio' ? 'audio' : 'image',
         blob: file,
+        optimizePreset: mode === 'images' ? 'balanced-4k' : undefined,
       });
       count += 1;
     }
@@ -94,7 +99,7 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
     }
 
     await onMediaChanged();
-    onNotify('success', `Đã tải lên ${count} tệp vào thư viện IndexedDB.`);
+    onNotify('success', `Đã tối ưu & tải lên ${count} tệp vào thư viện IndexedDB.`);
     if (uploadRef.current) uploadRef.current.value = '';
   };
 
@@ -207,7 +212,10 @@ export const MediaLibraryView: React.FC<MediaLibraryViewProps> = ({
               >
                 <button
                   type="button"
-                  onClick={() => url && setPreviewUrl({ name: asset.name, url })}
+                  onClick={async () => {
+                    const fullUrl = await getMediaObjectUrl(asset.id);
+                    if (fullUrl) setPreviewUrl({ name: asset.name, url: fullUrl });
+                  }}
                   className="aspect-[16/10] w-full bg-slate-100 overflow-hidden relative text-left"
                 >
                   {url ? (

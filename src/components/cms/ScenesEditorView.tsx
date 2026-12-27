@@ -7,6 +7,7 @@ import {
   Home,
   ImagePlus,
   Info,
+  Layers,
   MousePointerClick,
   Navigation,
   Plus,
@@ -14,7 +15,11 @@ import {
   Upload,
   Volume2,
 } from 'lucide-react';
-import { preloadMediaUrls, saveMediaAsset } from '../../db/indexedDb';
+import {
+  getMediaObjectUrl,
+  preloadThumbnailUrls,
+  saveMediaAsset,
+} from '../../db/indexedDb';
 import type {
   HotspotIconType,
   PoiIconType,
@@ -24,7 +29,12 @@ import type {
   TourScene,
   TransitionEffect,
 } from '../../types/vr';
+import {
+  OPTIMIZATION_PRESETS,
+  type ImageOptimizationPreset,
+} from '../../utils/imageOptimizer';
 import { CameraViewState, PanoramaCanvas360 } from '../viewer/PanoramaCanvas360';
+import { PanoramaBuilderModal } from './PanoramaBuilderModal';
 
 interface ScenesEditorViewProps {
   tour: TourProject;
@@ -51,7 +61,15 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
   const [selectedSceneId, setSelectedSceneId] = useState<string>(
     initialSceneId || tour.defaultSceneId || sortedScenes[0]?.id || '',
   );
-  const [mediaUrls, setMediaUrls] = useState<Record<string, string>>({});
+  const [sceneThumbUrls, setSceneThumbUrls] = useState<Record<string, string>>({});
+  const [activePanorama, setActivePanorama] = useState<{ sceneId: string; url: string | null }>({
+    sceneId: '',
+    url: null,
+  });
+  const [prefetchUrls, setPrefetchUrls] = useState<string[]>([]);
+  const [nadirUrl, setNadirUrl] = useState<string | null>(null);
+  const [poiMediaUrls, setPoiMediaUrls] = useState<Record<string, string>>({});
+  const [optimizePreset, setOptimizePreset] = useState<ImageOptimizationPreset>('balanced-4k');
   const [placementMode, setPlacementMode] = useState<'none' | 'hotspot' | 'poi'>('none');
   const [selectedMarker, setSelectedMarker] = useState<{
     kind: 'hotspot' | 'poi';
@@ -68,6 +86,7 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
     nonce: number;
   } | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(false);
 
   const panoInputRef = useRef<HTMLInputElement | null>(null);
   const poiImgInputRef = useRef<HTMLInputElement | null>(null);
@@ -94,27 +113,72 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
     }
   }, [initialFocus]);
 
+  // 1. Load lightweight thumbnails (~15–25KB) for the left scene list
   useEffect(() => {
     let active = true;
-    const ids: Array<string | undefined> = [
-      tour.settings.nadirMediaId,
-      ...tour.scenes.flatMap((s) => [
-        s.panoramaMediaId,
-        ...s.pois.flatMap((p) => [p.imageMediaId, p.audioMediaId]),
-      ]),
-    ];
-    preloadMediaUrls(ids).then((urls) => {
-      if (active) setMediaUrls(urls);
+    const ids = tour.scenes.map((s) => s.panoramaMediaId);
+    preloadThumbnailUrls(ids).then((urls) => {
+      if (active) setSceneThumbUrls(urls);
     });
     return () => {
       active = false;
     };
-  }, [tour]);
+  }, [tour.scenes]);
+
+  // 2. Load Nadir cap lazily if configured
+  useEffect(() => {
+    let active = true;
+    if (!tour.settings.nadirMediaId) {
+      setNadirUrl(null);
+      return;
+    }
+    getMediaObjectUrl(tour.settings.nadirMediaId).then((url) => {
+      if (active) setNadirUrl(url);
+    });
+    return () => {
+      active = false;
+    };
+  }, [tour.settings.nadirMediaId]);
 
   const activeScene = useMemo(
     () => sortedScenes.find((s) => s.id === selectedSceneId) ?? sortedScenes[0] ?? null,
     [sortedScenes, selectedSceneId],
   );
+
+  // 3. Lazy-load full-res panorama for active scene + prefetch up to 3 hotspot neighbors
+  useEffect(() => {
+    let active = true;
+    if (!activeScene) {
+      setActivePanorama({ sceneId: '', url: null });
+      setPrefetchUrls([]);
+      return;
+    }
+
+    const targetSceneId = activeScene.id;
+    getMediaObjectUrl(activeScene.panoramaMediaId).then((url) => {
+      if (active) setActivePanorama({ sceneId: targetSceneId, url });
+    });
+
+    const neighborMediaIds = Array.from(
+      new Set(
+        activeScene.hotspots
+          .map((hs) => tour.scenes.find((s) => s.id === hs.targetSceneId)?.panoramaMediaId)
+          .filter(
+            (id): id is string => Boolean(id) && id !== activeScene.panoramaMediaId,
+          ),
+      ),
+    ).slice(0, 3);
+
+    Promise.all(neighborMediaIds.map((id) => getMediaObjectUrl(id))).then((urls) => {
+      if (active) {
+        setPrefetchUrls(urls.filter((u): u is string => Boolean(u)));
+      }
+    });
+
+    return () => {
+      active = false;
+    };
+  }, [activeScene?.id, activeScene?.panoramaMediaId, activeScene?.hotspots, tour.scenes]);
 
   const sceneTitleMap = useMemo(() => {
     const map: Record<string, string> = {};
@@ -134,21 +198,52 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
       ? activeScene.pois.find((p) => p.id === selectedMarker.id) ?? null
       : null;
 
+  // 4. Lazy-load image & audio attachments only for the currently inspected POI
+  useEffect(() => {
+    let active = true;
+    if (!activePoi) return;
+    const ids = [activePoi.imageMediaId, activePoi.audioMediaId].filter((id): id is string =>
+      Boolean(id),
+    );
+    if (ids.length === 0) return;
+
+    Promise.all(ids.map(async (id) => [id, await getMediaObjectUrl(id)] as const)).then(
+      (entries) => {
+        if (!active) return;
+        setPoiMediaUrls((prev) => {
+          const next = { ...prev };
+          entries.forEach(([id, url]) => {
+            if (url) next[id] = url;
+          });
+          return next;
+        });
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [activePoi?.id, activePoi?.imageMediaId, activePoi?.audioMediaId]);
+
   const handleUploadPanoramas = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
     setUploading(true);
     try {
       const addedScenes: TourScene[] = [];
       let nextOrder = tour.scenes.length;
+      let totalOriginalBytes = 0;
+      let totalOptimizedBytes = 0;
 
       for (const file of Array.from(files)) {
         if (!file.type.startsWith('image/')) continue;
+        totalOriginalBytes += file.size;
         const saved = await saveMediaAsset({
           tourId: tour.id,
           name: file.name,
           kind: 'panorama',
           blob: file,
+          optimizePreset,
         });
+        totalOptimizedBytes += saved.size;
         const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[-_]+/g, ' ');
         addedScenes.push({
           id: `scene_${Date.now()}_${nextOrder}_${Math.random().toString(36).slice(2, 6)}`,
@@ -165,7 +260,7 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
       }
 
       if (addedScenes.length === 0) {
-        onNotify('error', 'Vui lòng chọn tệp ảnh JPG hoặc PNG hợp lệ.');
+        onNotify('error', 'Vui lòng chọn tệp ảnh JPG, PNG hoặc WebP hợp lệ.');
         return;
       }
 
@@ -177,7 +272,19 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
         scenes: nextScenes,
       };
 
-      await onUpdateTour(nextTour, `Đã tải lên ${addedScenes.length} ảnh toàn cảnh 360°.`);
+      const savedPct =
+        totalOriginalBytes > 0
+          ? Math.max(0, Math.round(((totalOriginalBytes - totalOptimizedBytes) / totalOriginalBytes) * 100))
+          : 0;
+      const optNote =
+        savedPct >= 5
+          ? ` (tối ưu giảm ${savedPct}% dung lượng)`
+          : ' (đã tạo ảnh thu nhỏ riêng)';
+
+      await onUpdateTour(
+        nextTour,
+        `Đã tải lên ${addedScenes.length} ảnh toàn cảnh 360°${optNote}.`,
+      );
       await onMediaChanged();
       setSelectedSceneId(addedScenes[0].id);
       setSelectedMarker(null);
@@ -187,6 +294,48 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
       setUploading(false);
       if (panoInputRef.current) panoInputRef.current.value = '';
     }
+  };
+
+  const handleCreateSceneFromStitchedBlob = async (
+    sceneTitle: string,
+    blob: Blob,
+    filename: string,
+  ) => {
+    const saved = await saveMediaAsset({
+      tourId: tour.id,
+      name: filename,
+      kind: 'panorama',
+      blob,
+      optimizePreset,
+    });
+
+    const newScene: TourScene = {
+      id: `scene_${Date.now()}_${tour.scenes.length}_${Math.random().toString(36).slice(2, 6)}`,
+      title: sceneTitle,
+      order: tour.scenes.length,
+      panoramaMediaId: saved.id,
+      initialYaw: 0,
+      initialPitch: 0,
+      initialHfov: tour.settings.defaultHfov,
+      hotspots: [],
+      pois: [],
+    };
+
+    const nextTour: TourProject = {
+      ...tour,
+      defaultSceneId: tour.defaultSceneId || newScene.id,
+      thumbnailMediaId: tour.thumbnailMediaId || saved.id,
+      scenes: [...tour.scenes, newScene],
+    };
+
+    const optNote = saved.savedPercent >= 5 ? ` · giảm ${saved.savedPercent}% dung lượng` : '';
+    await onUpdateTour(
+      nextTour,
+      `Đã tạo phòng "${sceneTitle}" từ ảnh ghép 360° chuẩn tỷ lệ 2:1${optNote}.`,
+    );
+    await onMediaChanged();
+    setSelectedSceneId(newScene.id);
+    setSelectedMarker(null);
   };
 
   const updateActiveScene = async (
@@ -354,6 +503,7 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
       name: file.name,
       kind,
       blob: file,
+      optimizePreset: kind === 'image' ? 'balanced-4k' : undefined,
     });
     if (kind === 'image') {
       await handleUpdatePoi({ imageMediaId: saved.id });
@@ -369,22 +519,59 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
       {/* Left Column: Scene List & Multi-Upload */}
       <div className="xl:col-span-3 bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col">
-        <div className="p-4 border-b border-slate-200 flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold text-slate-900">Danh sách Phòng (Scenes)</h2>
-            <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-              {sortedScenes.length} phòng 360°
-            </p>
+        <div className="p-4 border-b border-slate-200 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900">Danh sách Phòng (Scenes)</h2>
+              <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                {sortedScenes.length} phòng 360°
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => panoInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#6C5CE7] hover:bg-[#5646D1] px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap disabled:opacity-60"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{uploading ? 'Đang tải...' : 'Tải ảnh 360°'}</span>
+            </button>
           </div>
+
           <button
             type="button"
-            disabled={uploading}
-            onClick={() => panoInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#6C5CE7] hover:bg-[#5646D1] px-3 py-1.5 text-xs font-semibold text-white transition-colors whitespace-nowrap disabled:opacity-60"
+            onClick={() => setBuilderOpen(true)}
+            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg border border-[#6C5CE7]/35 bg-[#F4F2FF] hover:bg-[#EAE6FF] px-3 py-2 text-xs font-semibold text-[#4E3ED4] transition-colors whitespace-nowrap"
           >
-            <Upload className="w-3.5 h-3.5" />
-            <span>{uploading ? 'Đang tải...' : 'Tải ảnh 360°'}</span>
+            <Layers className="w-3.5 h-3.5" />
+            <span>Ghép nhiều ảnh 2D → 360° (2:1)</span>
           </button>
+
+          {/* Auto-Optimization Quality Preset */}
+          <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 space-y-1">
+            <label
+              htmlFor="pano-opt-preset"
+              className="block text-[11px] font-semibold text-slate-700"
+            >
+              Chế độ tối ưu ảnh khi tải lên
+            </label>
+            <select
+              id="pano-opt-preset"
+              value={optimizePreset}
+              onChange={(e) => setOptimizePreset(e.target.value as ImageOptimizationPreset)}
+              className="w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 focus:border-[#6C5CE7] focus:outline-none"
+            >
+              {OPTIMIZATION_PRESETS.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-[10px] leading-snug text-slate-500">
+              {OPTIMIZATION_PRESETS.find((p) => p.id === optimizePreset)?.desc}
+            </p>
+          </div>
+
           <input
             ref={panoInputRef}
             type="file"
@@ -401,21 +588,30 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
               <ImagePlus className="w-8 h-8 text-slate-400 mx-auto" />
               <p className="mt-2 text-xs font-semibold text-slate-700">Chưa có ảnh 360° nào</p>
               <p className="mt-1 text-xs text-slate-500">
-                Hỗ trợ tải nhiều ảnh toàn cảnh Equirectangular (tỷ lệ 2:1 JPG/PNG).
+                Tải sẵn ảnh Equirectangular 2:1 hoặc ghép nhiều ảnh chụp 2D thông thường thành ảnh 360°.
               </p>
-              <button
-                type="button"
-                onClick={() => panoInputRef.current?.click()}
-                className="mt-3 rounded-lg bg-[#6C5CE7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5646D1]"
-              >
-                Chọn ảnh từ máy tính
-              </button>
+              <div className="mt-3 flex flex-col gap-2">
+                <button
+                  type="button"
+                  onClick={() => panoInputRef.current?.click()}
+                  className="rounded-lg bg-[#6C5CE7] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5646D1]"
+                >
+                  Tải ảnh 360° có sẵn
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBuilderOpen(true)}
+                  className="rounded-lg border border-[#6C5CE7]/35 bg-white hover:bg-[#F4F2FF] px-3.5 py-2 text-xs font-semibold text-[#4E3ED4]"
+                >
+                  Ghép nhiều ảnh 2D → 360°
+                </button>
+              </div>
             </div>
           ) : (
             sortedScenes.map((scene, idx) => {
               const isSelected = scene.id === activeScene?.id;
               const isDefault = scene.id === tour.defaultSceneId;
-              const thumb = mediaUrls[scene.panoramaMediaId];
+              const thumb = sceneThumbUrls[scene.panoramaMediaId];
 
               return (
                 <div
@@ -597,10 +793,10 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
           {activeScene ? (
             <>
               <PanoramaCanvas360
-                panoramaUrl={mediaUrls[activeScene.panoramaMediaId] ?? null}
-                nadirUrl={
-                  tour.settings.nadirMediaId ? mediaUrls[tour.settings.nadirMediaId] : null
-                }
+                panoramaUrl={activePanorama.sceneId === activeScene.id ? activePanorama.url : null}
+                previewUrl={sceneThumbUrls[activeScene.panoramaMediaId] ?? null}
+                prefetchUrls={prefetchUrls}
+                nadirUrl={nadirUrl}
                 nadirScale={tour.settings.nadirScale}
                 initialYaw={activeScene.initialYaw}
                 initialPitch={activeScene.initialPitch}
@@ -852,10 +1048,10 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Hình ảnh minh họa
                 </label>
-                {activePoi.imageMediaId && mediaUrls[activePoi.imageMediaId] && (
+                {activePoi.imageMediaId && poiMediaUrls[activePoi.imageMediaId] && (
                   <div className="relative mb-2 rounded-lg overflow-hidden border border-slate-200">
                     <img
-                      src={mediaUrls[activePoi.imageMediaId]}
+                      src={poiMediaUrls[activePoi.imageMediaId]}
                       alt={activePoi.title}
                       referrerPolicy="no-referrer"
                       className="w-full h-28 object-cover"
@@ -891,10 +1087,10 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Âm thanh thuyết minh
                 </label>
-                {activePoi.audioMediaId && mediaUrls[activePoi.audioMediaId] && (
+                {activePoi.audioMediaId && poiMediaUrls[activePoi.audioMediaId] && (
                   <div className="mb-2 space-y-1.5">
                     <audio
-                      src={mediaUrls[activePoi.audioMediaId]}
+                      src={poiMediaUrls[activePoi.audioMediaId]}
                       controls
                       className="w-full h-8"
                     />
@@ -1060,6 +1256,16 @@ export const ScenesEditorView: React.FC<ScenesEditorViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* 2D-to-360° Equirectangular 2:1 Builder Modal */}
+      <PanoramaBuilderModal
+        open={builderOpen}
+        defaultSceneNumber={tour.scenes.length + 1}
+        nadirUrl={nadirUrl}
+        nadirScale={tour.settings.nadirScale}
+        onClose={() => setBuilderOpen(false)}
+        onCreateSceneFromBlob={handleCreateSceneFromStitchedBlob}
+      />
     </div>
   );
 };

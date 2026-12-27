@@ -10,6 +10,7 @@ import {
   Info,
   Layers,
   LayoutDashboard,
+  LogOut,
   Map as MapIcon,
   Menu,
   Music,
@@ -43,6 +44,8 @@ import { ScenesEditorView } from './components/cms/ScenesEditorView';
 import { TourListView } from './components/cms/TourListView';
 import { TourSettingsView } from './components/cms/TourSettingsView';
 import { VrViewerModal } from './components/viewer/VrViewerModal';
+import { LoginView } from './components/auth/LoginView';
+import type { AuthUser } from './components/auth/LoginView';
 
 const PAGE_TITLES: Record<CmsPageId, { title: string; subtitle: string }> = {
   dashboard: {
@@ -87,7 +90,7 @@ const PAGE_TITLES: Record<CmsPageId, { title: string; subtitle: string }> = {
   },
   publish: {
     title: 'Xuất bản & Sao lưu dự án',
-    subtitle: 'Chia sẻ liên kết, mã nhúng iFrame, xuất nhập JSON và đóng gói Web HTML độc lập',
+    subtitle: 'Xuất link xem độc lập rút gọn, tạo mã QR, mã nhúng iFrame và đóng gói Web HTML/ZIP offline',
   },
 };
 
@@ -108,6 +111,14 @@ export default function App() {
   const [vrPreviewTourId, setVrPreviewTourId] = useState<string | null>(null);
   const [launchedDirectVr, setLaunchedDirectVr] = useState(false);
 
+  // Server-verified authentication state (token held strictly in React memory)
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authNeedsSetup, setAuthNeedsSetup] = useState(false);
+  const [authEnvConfigured, setAuthEnvConfigured] = useState(false);
+  const [authSuggestedUsername, setAuthSuggestedUsername] = useState('admin');
+  const [authToken, setAuthToken] = useState<string | null>(null);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+
   // Deep-link into Visual 360 Editor scene/marker
   const [editorTargetSceneId, setEditorTargetSceneId] = useState<string | null>(null);
   const [editorFocus, setEditorFocus] = useState<{
@@ -126,6 +137,50 @@ export default function App() {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3600);
   }, []);
+
+  const fetchAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' });
+      if (!res.ok) throw new Error('status-error');
+      const data = (await res.json()) as {
+        needsSetup?: boolean;
+        envConfigured?: boolean;
+        suggestedUsername?: string;
+      };
+      setAuthNeedsSetup(Boolean(data.needsSetup));
+      setAuthEnvConfigured(Boolean(data.envConfigured));
+      if (data.suggestedUsername) setAuthSuggestedUsername(data.suggestedUsername);
+    } catch {
+      // Keep default state; login form will show connection error if submitted
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchAuthStatus();
+  }, [fetchAuthStatus]);
+
+  const handleLogout = useCallback(async () => {
+    const tokenToRevoke = authToken;
+    setAuthToken(null);
+    setAuthUser(null);
+    setVrPreviewTourId(null);
+    setLaunchedDirectVr(false);
+    setMobileNavOpen(false);
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/auth/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenToRevoke}` },
+        });
+      } catch {
+        // Ignore network errors during logout cleanup
+      }
+    }
+    await fetchAuthStatus();
+    notify('info', 'Đã đăng xuất khỏi khu vực quản trị.');
+  }, [authToken, fetchAuthStatus, notify]);
 
   const refreshMediaAndQuota = useCallback(async () => {
     const [media, bytes] = await Promise.all([getAllMediaMeta(), getTotalStorageBytes()]);
@@ -151,18 +206,52 @@ export default function App() {
         setMediaList(media);
         setTotalStorageBytes(bytes);
 
-        // Handle ?tour=<id>&view=vr share/iframe link
-        const params = new URLSearchParams(window.location.search);
-        const paramTourId = params.get('tour');
-        const paramView = params.get('view');
+        // Handle friendly direct links (?xem=<slug>, #/<slug>, or legacy ?tour=<id>&view=vr)
+        const extractDirectKey = (): { key: string | null; isDirectVr: boolean } => {
+          const params = new URLSearchParams(window.location.search);
+          const xemParam = params.get('xem')?.trim();
+          if (xemParam) return { key: xemParam, isDirectVr: true };
 
-        const initialTour =
-          existingTours.find((t) => t.id === paramTourId) ?? existingTours[0];
+          const rawHash = window.location.hash || '';
+          if (rawHash.startsWith('#/')) {
+            let hashPath = rawHash.slice(2).split('?')[0].trim();
+            if (hashPath.startsWith('xem/')) hashPath = hashPath.slice(4);
+            hashPath = hashPath.replace(/^\/+|\/+$/g, '');
+            if (hashPath) {
+              try {
+                return { key: decodeURIComponent(hashPath), isDirectVr: true };
+              } catch {
+                return { key: hashPath, isDirectVr: true };
+              }
+            }
+          }
+
+          const paramTourId = params.get('tour')?.trim();
+          const paramView = params.get('view')?.trim();
+          if (paramTourId) {
+            return { key: paramTourId, isDirectVr: paramView === 'vr' };
+          }
+          return { key: null, isDirectVr: false };
+        };
+
+        const { key: directKey, isDirectVr } = extractDirectKey();
+        const normalizedKey = directKey?.toLowerCase() ?? '';
+        const matchedTour = directKey
+          ? existingTours.find(
+              (t) =>
+                t.slug?.toLowerCase() === normalizedKey ||
+                t.id.toLowerCase() === normalizedKey,
+            )
+          : undefined;
+
+        const initialTour = matchedTour ?? existingTours[0];
         if (initialTour) {
           setActiveTourId(initialTour.id);
-          if (paramView === 'vr') {
-            setVrPreviewTourId(initialTour.id);
+          if (isDirectVr && matchedTour) {
+            setVrPreviewTourId(matchedTour.id);
             setLaunchedDirectVr(true);
+          } else if (isDirectVr && directKey && !matchedTour) {
+            notify('info', `Không tìm thấy tour với đường dẫn "${directKey}".`);
           }
         }
       } catch {
@@ -177,6 +266,37 @@ export default function App() {
       mounted = false;
     };
   }, [notify]);
+
+  // Listen to hash changes so navigating to #/<slug> opens standalone view immediately
+  useEffect(() => {
+    const handleHashChange = () => {
+      const rawHash = window.location.hash || '';
+      if (!rawHash.startsWith('#/')) return;
+      let hashPath = rawHash.slice(2).split('?')[0].trim();
+      if (hashPath.startsWith('xem/')) hashPath = hashPath.slice(4);
+      hashPath = hashPath.replace(/^\/+|\/+$/g, '');
+      if (!hashPath) return;
+
+      let decoded = hashPath;
+      try {
+        decoded = decodeURIComponent(hashPath);
+      } catch {
+        // Keep raw hashPath
+      }
+      const lower = decoded.toLowerCase();
+      const matched = tours.find(
+        (t) => t.slug?.toLowerCase() === lower || t.id.toLowerCase() === lower,
+      );
+      if (matched) {
+        setActiveTourId(matched.id);
+        setVrPreviewTourId(matched.id);
+        setLaunchedDirectVr(true);
+      }
+    };
+
+    window.addEventListener('hashchange', handleHashChange);
+    return () => window.removeEventListener('hashchange', handleHashChange);
+  }, [tours]);
 
   const activeTour = useMemo(
     () => tours.find((t) => t.id === activeTourId) ?? tours[0] ?? null,
@@ -278,7 +398,7 @@ export default function App() {
 
   const pageMeta = PAGE_TITLES[activePage];
 
-  if (initializing) {
+  if (initializing || (!launchedDirectVr && authChecking)) {
     return (
       <div className="min-h-screen flex flex-col items-center justify-center bg-[#F8F9FC] p-6 text-center">
         <div className="w-12 h-12 rounded-xl bg-[#6C5CE7] text-white flex items-center justify-center font-bold text-lg shadow-lg">
@@ -289,6 +409,65 @@ export default function App() {
           Đang nạp cơ sở dữ liệu IndexedDB và không gian di tích Đình Cao Dương...
         </p>
       </div>
+    );
+  }
+
+  // Standalone direct-view links (?xem=, #/, ?tour=&view=vr) bypass login for public visitors
+  if (launchedDirectVr && previewTour) {
+    return (
+      <VrViewerModal
+        tour={previewTour}
+        showExitToCms={false}
+        onExit={() => {
+          setVrPreviewTourId(null);
+          setLaunchedDirectVr(false);
+        }}
+      />
+    );
+  }
+
+  // Gate CMS management area behind server-verified login
+  if (!authToken || !authUser) {
+    return (
+      <>
+        <LoginView
+          needsSetup={authNeedsSetup}
+          envConfigured={authEnvConfigured}
+          suggestedUsername={authSuggestedUsername}
+          onAuthenticated={(token, user, envCfg) => {
+            setAuthToken(token);
+            setAuthUser(user);
+            setAuthNeedsSetup(false);
+            setAuthEnvConfigured(envCfg);
+            notify('success', `Xin chào ${user.username}! Đã đăng nhập vào VR360 Studio.`);
+          }}
+        />
+        {toasts.length > 0 && (
+          <div className="fixed bottom-4 right-4 z-[60] flex flex-col gap-2 max-w-sm">
+            {toasts.map((toast) => (
+              <div
+                key={toast.id}
+                className={`rounded-xl px-4 py-3 text-xs font-semibold shadow-lg border flex items-center justify-between gap-3 ${
+                  toast.type === 'success'
+                    ? 'bg-emerald-950 text-emerald-50 border-emerald-700'
+                    : toast.type === 'error'
+                      ? 'bg-red-950 text-red-50 border-red-700'
+                      : 'bg-slate-900 text-slate-100 border-slate-700'
+                }`}
+              >
+                <span>{toast.message}</span>
+                <button
+                  type="button"
+                  onClick={() => setToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+                  className="opacity-70 hover:opacity-100"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </>
     );
   }
 
@@ -513,15 +692,30 @@ export default function App() {
           </button>
         </nav>
 
-        {/* Quiet Sidebar Footer */}
-        {!sidebarCollapsed && (
-          <div className="p-4 border-t border-white/15 text-[11px] text-white/75 space-y-0.5">
-            <p className="font-semibold text-white/95">Lưu trữ cục bộ IndexedDB</p>
-            <p className="font-mono tabular-nums">
-              Đã dùng {(totalStorageBytes / (1024 * 1024)).toFixed(2)} MB · {tours.length} dự án
-            </p>
-          </div>
-        )}
+        {/* Admin Account & Storage Footer */}
+        <div className="p-3.5 border-t border-white/15 space-y-3 shrink-0">
+          {!sidebarCollapsed && (
+            <div className="text-[11px] text-white/75 space-y-0.5 px-1">
+              <p className="font-semibold text-white/95 truncate">
+                Quản trị: {authUser.username}
+              </p>
+              <p className="font-mono tabular-nums">
+                {(totalStorageBytes / (1024 * 1024)).toFixed(2)} MB · {tours.length} dự án
+              </p>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={handleLogout}
+            title="Đăng xuất"
+            className={`w-full flex items-center ${
+              sidebarCollapsed ? 'justify-center px-2' : 'gap-2.5 px-3'
+            } py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors`}
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            {!sidebarCollapsed && <span>Đăng xuất</span>}
+          </button>
+        </div>
       </aside>
 
       {/* Main Content Shell */}
@@ -728,7 +922,12 @@ export default function App() {
           {activePage === 'publish' && activeTour && (
             <PublishExportView
               tour={activeTour}
+              existingSlugs={tours
+                .filter((t) => t.id !== activeTour.id)
+                .map((t) => (t.slug || '').toLowerCase())
+                .filter(Boolean)}
               onPreviewTour={() => handleOpenPreview()}
+              onUpdateTour={handleUpdateTour}
               onImportedTour={async (imported) => {
                 setTours((prev) => [imported, ...prev]);
                 setActiveTourId(imported.id);
@@ -766,7 +965,7 @@ export default function App() {
       {previewTour && (
         <VrViewerModal
           tour={previewTour}
-          showExitToCms={!launchedDirectVr || true}
+          showExitToCms={!launchedDirectVr}
           onExit={() => {
             setVrPreviewTourId(null);
             setLaunchedDirectVr(false);

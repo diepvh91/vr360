@@ -89,7 +89,11 @@ export interface MediaAssetRecord {
   kind: MediaKind;
   mimeType: string;
   size: number;
+  originalSize?: number;
+  width?: number;
+  height?: number;
   blob: Blob;
+  thumbBlob?: Blob;
   createdAt: string;
 }
 
@@ -100,6 +104,10 @@ export interface MediaAssetMeta {
   kind: MediaKind;
   mimeType: string;
   size: number;
+  originalSize?: number;
+  width?: number;
+  height?: number;
+  hasThumb?: boolean;
   createdAt: string;
 }
 
