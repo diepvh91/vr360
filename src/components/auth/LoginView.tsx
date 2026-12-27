@@ -17,6 +17,7 @@ export interface AuthUser {
 interface LoginViewProps {
   needsSetup: boolean;
   envConfigured: boolean;
+  missingEnvConfig?: boolean;
   suggestedUsername: string;
   onAuthenticated: (token: string, user: AuthUser, envConfigured: boolean) => void;
 }
@@ -24,6 +25,7 @@ interface LoginViewProps {
 export const LoginView: React.FC<LoginViewProps> = ({
   needsSetup,
   envConfigured,
+  missingEnvConfig = false,
   suggestedUsername,
   onAuthenticated,
 }) => {
@@ -266,6 +268,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </span>
             </button>
           </form>
+
+          {missingEnvConfig && (
+            <div className="mt-5 rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-[11px] text-amber-900 leading-relaxed space-y-1">
+              <p className="font-semibold">Chưa cấu hình tài khoản quản trị trên máy chủ Vercel</p>
+              <p>
+                Vào <strong>Vercel → Project → Settings → Environment Variables</strong>, thêm{' '}
+                <span className="font-mono font-semibold">ADMIN_USERNAME</span> và{' '}
+                <span className="font-mono font-semibold">ADMIN_PASSWORD</span> rồi nhấn{' '}
+                <strong>Redeploy</strong> để kích hoạt đăng nhập.
+              </p>
+            </div>
+          )}
 
           {needsSetup && (
             <p className="mt-5 rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-[11px] text-slate-600 leading-relaxed">

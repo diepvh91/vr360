@@ -115,6 +115,7 @@ export default function App() {
   const [authChecking, setAuthChecking] = useState(true);
   const [authNeedsSetup, setAuthNeedsSetup] = useState(false);
   const [authEnvConfigured, setAuthEnvConfigured] = useState(false);
+  const [authMissingEnv, setAuthMissingEnv] = useState(false);
   const [authSuggestedUsername, setAuthSuggestedUsername] = useState('admin');
   const [authToken, setAuthToken] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
@@ -145,10 +146,12 @@ export default function App() {
       const data = (await res.json()) as {
         needsSetup?: boolean;
         envConfigured?: boolean;
+        missingEnvOnServerless?: boolean;
         suggestedUsername?: string;
       };
       setAuthNeedsSetup(Boolean(data.needsSetup));
       setAuthEnvConfigured(Boolean(data.envConfigured));
+      setAuthMissingEnv(Boolean(data.missingEnvOnServerless));
       if (data.suggestedUsername) setAuthSuggestedUsername(data.suggestedUsername);
     } catch {
       // Keep default state; login form will show connection error if submitted
@@ -433,12 +436,14 @@ export default function App() {
         <LoginView
           needsSetup={authNeedsSetup}
           envConfigured={authEnvConfigured}
+          missingEnvConfig={authMissingEnv}
           suggestedUsername={authSuggestedUsername}
           onAuthenticated={(token, user, envCfg) => {
             setAuthToken(token);
             setAuthUser(user);
             setAuthNeedsSetup(false);
             setAuthEnvConfigured(envCfg);
+            setAuthMissingEnv(false);
             notify('success', `Xin chào ${user.username}! Đã đăng nhập vào VR360 Studio.`);
           }}
         />
